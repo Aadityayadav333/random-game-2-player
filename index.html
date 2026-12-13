@@ -1,0 +1,126 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Street Duo</title>
+<style>
+body{margin:0;background:#111;color:#eee;font:15px sans-serif;text-align:center;user-select:none;touch-action:none}
+canvas{width:100%;max-width:960px;max-height:72vh;object-fit:contain}
+button{font-size:20px;width:52px;height:48px;margin:2px}
+#task{min-height:40px;padding:4px}
+</style>
+<div id="task">Connecting... (start the game with: node server.js)</div>
+<canvas id="c" width="960" height="640"></canvas>
+<div><button data-k="l">◀</button><button data-k="u">▲</button><button data-k="d">▼</button><button data-k="r">▶</button><button data-k="a">👊</button><button data-k="e">🚗</button><button data-k="x">↻</button></div>
+<script>
+const q = new URLSearchParams(location.search), room = q.get('room') || 'main';
+const g = document.getElementById('c').getContext('2d'), task = document.getElementById('task');
+const dark = document.createElement('canvas'); dark.width = 960; dark.height = 640;
+const d = dark.getContext('2d');
+let me, held = new Set(), queue = Promise.resolve();
+
+const es = new EventSource('/join?room=' + encodeURIComponent(room));
+es.addEventListener('you', e => me = JSON.parse(e.data));
+es.addEventListener('full', () => { es.close(); task.textContent = 'Room full. Add ?room=another to the link.'; });
+es.onmessage = e => draw(JSON.parse(e.data));
+es.onerror = () => { if (es.readyState !== 2) task.textContent = 'Reconnecting... is the server running?'; };
+
+function send(extra = '') {        // queued so key presses arrive in order
+  if (!me) return;
+  const url = `/input?room=${encodeURIComponent(room)}&id=${me.id}&k=${[...held].join('') + extra}`;
+  queue = queue.then(() => fetch(url)).catch(() => {});
+}
+function press(k, down) {
+  if ('eax'.includes(k)) { if (down) send(k); return; }
+  if (held.has(k) === down) return;
+  down ? held.add(k) : held.delete(k);
+  send();
+}
+const KEYS = { ArrowUp: 'u', ArrowDown: 'd', ArrowLeft: 'l', ArrowRight: 'r', KeyW: 'u', KeyS: 'd', KeyA: 'l', KeyD: 'r', KeyE: 'e', Space: 'a', KeyR: 'x' };
+for (const [ev, down] of [['keydown', true], ['keyup', false]])
+  addEventListener(ev, e => { const k = KEYS[e.code]; if (k) { e.preventDefault(); if (!e.repeat) press(k, down); } });
+document.querySelectorAll('button').forEach(b => {
+  b.onpointerdown = () => press(b.dataset.k, true);
+  b.onpointerup = b.onpointerleave = b.onpointercancel = () => press(b.dataset.k, false);
+});
+addEventListener('blur', () => { held.clear(); send(); });
+
+// ground, block colour, block decoration
+const ENV = { day: ['#555', '#34495e', ''], night: ['#2b2f3a', '#56423a', '📦'], warehouse: ['#6b5b45', '#3d2f20', '📦'],
+  winter: ['#e8f1f8', '#9db8c9', '🌲'], zombie: ['#2f3d2a', '#4a4f45', '🪦'], roof: ['#3a2b45', '#1d1526', ''] };
+const FACE = { cop: '👮', thug: '🥷', wolf: '🐺', zombie: '🧟', boss: '👹' };
+const box = (x, y, w, h, c) => { g.fillStyle = c; g.fillRect(x, y, w, h); };
+const dot = (x, y, r, c) => { g.fillStyle = c; g.beginPath(); g.arc(x, y, r, 0, 7); g.fill(); };
+const text = (t, x, y, s = 14, c = '#fff') => { g.fillStyle = c; g.font = `bold ${s}px sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(t, x, y); };
+const bar = (x, y, w, part, c) => { box(x - w / 2, y, w, 5, '#000'); box(x - w / 2, y, w * part, 5, c); };
+function wrap(t, y, width = 62) {
+  let line = '';
+  for (const word of t.split(' ')) {
+    if ((line + word).length > width) { text(line, 480, y, 22); y += 32; line = ''; }
+    line += word + ' ';
+  }
+  text(line, 480, y, 22);
+}
+
+function draw(s) {
+  const L = s.L, [ground, wallColor, deco] = ENV[L.env], mine = me ? me.i : 0;
+  box(0, 0, 960, 640, ground);
+  for (const [x, y, w, h] of L.blocks) {
+    box(x * 40, y * 40, w * 40, h * 40, wallColor);
+    if (deco) for (let i = 0; i < w; i++) for (let j = 0; j < h; j++) text(deco, x * 40 + i * 40 + 20, y * 40 + j * 40 + 20, 26);
+  }
+  if (s.phase === 2 && L.goal.at) {
+    const [x, y] = L.goal.at.map(v => v * 40 + 20);
+    dot(x, y, 45, '#e0a800aa'); text('GOAL', x, y);
+  }
+  if (s.phase === 1) s.items.forEach((list, i) => list.forEach(([x, y]) => {
+    dot(x, y, 18, i ? '#f6c8' : '#3cf8'); text(L.icons[i], x, y, 22);
+  }));
+  if (s.car) { box(s.car.x - 20, s.car.y - 15, 40, 30, '#d22'); text('🚗', s.car.x, s.car.y, 30); }
+  for (const [x, y, type, hp] of s.foes) {
+    const size = type === 'boss' ? 64 : 28;
+    text(FACE[type], x, y, size); bar(x, y - size / 2 - 7, size, hp, '#e33');
+  }
+  s.p.forEach((p, i) => {
+    if (!p) return;
+    const seat = s.car ? s.car.seats.indexOf(i) : -1, x = p.x + (seat < 0 ? 0 : seat ? 10 : -10);
+    if (p.swing) dot(x, p.y, 62, '#fff5');
+    if (L.ride === 'bike' && p.hp > 0) text('🏍️', x, p.y + 6, 30);
+    dot(x, p.y - (L.ride === 'bike' ? 8 : 0), 11, p.hp > 0 ? (i ? '#f6c' : '#3cf') : '#777');
+    text(p.hp > 0 ? (mine === i ? 'YOU' : i ? 'Kabir' : 'Arjun') : 'HELP! ' + p.revive.toFixed(1), x, p.y - 32, 12, L.env === 'winter' ? '#000' : '#fff');
+    bar(x, p.y - 23, 30, p.hp / 100, '#3d3');
+  });
+
+  if (L.env === 'night' || L.env === 'zombie') {       // darkness with torch light
+    d.globalCompositeOperation = 'source-over';
+    d.clearRect(0, 0, 960, 640);
+    d.fillStyle = L.env === 'night' ? '#000c' : '#021a02b0'; d.fillRect(0, 0, 960, 640);
+    d.globalCompositeOperation = 'destination-out';
+    const lights = [...s.p.filter(Boolean).map(p => [p.x, p.y, 140]),
+      ...(s.phase === 1 ? s.items.flat().map(([x, y]) => [x, y, 35]) : L.goal.at ? [[L.goal.at[0] * 40 + 20, L.goal.at[1] * 40 + 20, 70]] : [])];
+    for (const [x, y, r] of lights) {
+      const fade = d.createRadialGradient(x, y, r / 3, x, y, r);
+      fade.addColorStop(0, '#000'); fade.addColorStop(1, '#0000');
+      d.fillStyle = fade; d.fillRect(x - r, y - r, r * 2, r * 2);
+    }
+    g.drawImage(dark, 0, 0);
+  }
+  if (L.env === 'winter') for (let i = 0; i < 90; i++) {   // falling snow
+    const t = Date.now() / 20;
+    dot((i * 137 + t / 3) % 960, (i * 89 + t) % 640, 2 + i % 2, '#fff');
+  }
+
+  const joined = s.p[0] && s.p[1];
+  if (!joined || s.phase === 0 || s.phase === 3) {
+    box(0, 0, 960, 640, '#000c');
+    text(s.phase === 3 ? 'THE END' : 'Chapter ' + L.name, 480, 170, 40, '#fc3');
+    wrap(s.phase === 3 ? 'The Viper King is defeated and the antidote saves the city. Arjun and Kabir are finally free.' : L.story, 260);
+    if (s.msg) text(s.msg, 480, 420, 22, '#f66');
+    text(!joined ? 'Waiting for player 2...' : s.phase === 3 ? 'Press R / ↻ to play again'
+      : s.p[mine].ready ? 'Waiting for your partner...' : 'Both press SPACE / 👊 to start', 480, 490, 24);
+  }
+  let goal = '';
+  if (s.phase === 1) goal = s.items[mine].length ? `SOLO: ${L.solo[mine]} (${s.items[mine].length} left)` : 'Done! Help your partner survive.';
+  if (s.phase === 2) goal = 'TOGETHER: ' + L.team + (L.goal.type === 'clear' ? ` ${s.kills}/${L.goal.t}`
+    : L.goal.type === 'survive' ? ` ${Math.ceil(L.goal.t - s.t)}s` : L.goal.type === 'hold' && L.goal.t > 1 ? ` ${s.t.toFixed(1)}/${L.goal.t}s` : '');
+  task.textContent = !joined ? 'Send your friend this page link.' : `Level ${s.lvl + 1}/${s.total}  ${goal}`;
+}
+</script>
